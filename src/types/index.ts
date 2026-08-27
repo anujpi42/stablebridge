@@ -1,438 +1,934 @@
-// ─── Core Enums ──────────────────────────────────────────────────────────────
-export type KYCStatus = 'not_started' | 'pending' | 'approved' | 'rejected' | 'needs_review';
-export type KYBStatus = 'not_started' | 'pending' | 'under_review' | 'approved' | 'rejected';
-export type MerchantTier = 'starter' | 'growth' | 'enterprise';
-export type CryptoToken = 'USDT' | 'USDC';
-export type CryptoNetwork = 'TRX' | 'BSC' | 'ETH' | 'MATIC' | 'SOL' | 'BASE';
-export type FiatCurrency = 'INR';
-export type TransactionType = 'pool_sell' | 'direct_sell';
+// ─────────────────────────────────────────────────────────────────────────────
+// Pi42 Cross-Border — partner-facing domain model.
+//
+// PRD §1: nothing between the fiat-in event and the INR credit is rendered in
+// any partner-facing surface. No type in THIS file may carry a wallet address,
+// chain, token, tx hash, or OTC field. Those live in `types/internal.ts` and are
+// reachable only from the internal admin view.
+// ─────────────────────────────────────────────────────────────────────────────
 
-export type TransactionStatus =
-  | 'CREATED'
-  | 'BALANCE_CHECK'
-  | 'KYC_CHECK'
-  | 'KYT_SCREENING'
-  | 'TRAVEL_RULE_CHECK'
-  | 'CONVERSION_PENDING'
-  | 'PAYOUT_INITIATED'
-  | 'PAYOUT_PROCESSING'
-  | 'COMPLETED'
-  | 'PAYOUT_FAILED'
-  | 'KYC_REQUIRED'
-  | 'KYT_BLOCKED'
-  | 'TRAVEL_RULE_BLOCKED'
-  | 'REFUND_INITIATED'
-  | 'REFUND_COMPLETED';
+// ─── Environment ─────────────────────────────────────────────────────────────
+export type Environment = 'sandbox' | 'production';
 
-export const TRANSACTION_STATES: TransactionStatus[] = [
-  'CREATED',
-  'BALANCE_CHECK',
-  'KYC_CHECK',
-  'KYT_SCREENING',
-  'TRAVEL_RULE_CHECK',
-  'CONVERSION_PENDING',
-  'PAYOUT_INITIATED',
-  'PAYOUT_PROCESSING',
-  'COMPLETED',
+// ─── Corridors ───────────────────────────────────────────────────────────────
+export type Corridor = 'US_IN' | 'AE_IN';
+export type SendCurrency = 'USD' | 'AED';
+export type PayoutCurrency = 'INR';
+
+export interface CorridorMeta {
+  id: Corridor;
+  label: string;
+  shortLabel: string;
+  sendCurrency: SendCurrency;
+  originCountry: string;
+  originFlag: string;
+  /** IANA zone used to compute the origin banking calendar. */
+  originTimezone: string;
+  /** Local time of day after which a payout is priced at the next business day's rate. */
+  cutOffLocal: string;
+  enabled: boolean;
+}
+
+export const CORRIDORS: Record<Corridor, CorridorMeta> = {
+  US_IN: {
+    id: 'US_IN',
+    label: 'United States → India',
+    shortLabel: 'US → IN',
+    sendCurrency: 'USD',
+    originCountry: 'US',
+    originFlag: '🇺🇸',
+    originTimezone: 'America/New_York',
+    cutOffLocal: '17:00',
+    enabled: true,
+  },
+  AE_IN: {
+    id: 'AE_IN',
+    label: 'United Arab Emirates → India',
+    shortLabel: 'AE → IN',
+    sendCurrency: 'AED',
+    originCountry: 'AE',
+    originFlag: '🇦🇪',
+    originTimezone: 'Asia/Dubai',
+    cutOffLocal: '16:00',
+    enabled: true,
+  },
+};
+
+// ─── Payout status ───────────────────────────────────────────────────────────
+// PRD §6.3: single source of truth, used identically in UI, API and webhooks.
+// `processing` deliberately collapses four internal stages — exposing them
+// would leak the stablecoin leg.
+export type PayoutStatus =
+  | 'created'
+  | 'awaiting_funds'
+  | 'funds_received'
+  | 'processing'
+  | 'disbursing'
+  | 'paid'
+  | 'on_hold'
+  | 'returned'
+  | 'refunded'
+  | 'failed'
+  | 'cancelled';
+
+/** The ordered happy path, used by the in-flight funnel and the detail timeline. */
+export const PAYOUT_FLOW: PayoutStatus[] = [
+  'awaiting_funds',
+  'funds_received',
+  'processing',
+  'disbursing',
+  'paid',
 ];
 
-export const TERMINAL_STATES: TransactionStatus[] = [
-  'COMPLETED',
-  'PAYOUT_FAILED',
-  'KYC_REQUIRED',
-  'KYT_BLOCKED',
-  'TRAVEL_RULE_BLOCKED',
-  'REFUND_COMPLETED',
-];
+export type PayoutType = 'first_party' | 'third_party' | 'business';
 
-// ─── Core Models ─────────────────────────────────────────────────────────────
-export interface BankAccount {
+export interface PayoutTypeMeta {
+  id: PayoutType;
+  label: string;
+  description: string;
+  /** Third party requires an explicit declared relationship — PRD §4.1. */
+  requiresRelationship: boolean;
+  requiresInvoice: boolean;
+}
+
+export const PAYOUT_TYPES: Record<PayoutType, PayoutTypeMeta> = {
+  first_party: {
+    id: 'first_party',
+    label: 'First party',
+    description: 'Sender and beneficiary are the same person moving their own money.',
+    requiresRelationship: false,
+    requiresInvoice: false,
+  },
+  third_party: {
+    id: 'third_party',
+    label: 'Third party',
+    description: 'Sender is paying someone else — family support, rent, education fees.',
+    requiresRelationship: true,
+    requiresInvoice: false,
+  },
+  business: {
+    id: 'business',
+    label: 'Business payment',
+    description: 'A business abroad paying an Indian business — invoices, vendor settlements.',
+    requiresRelationship: false,
+    requiresInvoice: true,
+  },
+};
+
+// ─── Rails ───────────────────────────────────────────────────────────────────
+export type Rail = 'IMPS' | 'NEFT' | 'RTGS';
+
+export interface RailMeta {
+  id: Rail;
+  label: string;
+  description: string;
+  /** INR. Null means no ceiling. */
+  maxAmount: number | null;
+  minAmount: number;
+  /** Whether the rail clears outside Indian banking hours. */
+  roundTheClock: boolean;
+}
+
+export const RAILS: Record<Rail, RailMeta> = {
+  IMPS: {
+    id: 'IMPS',
+    label: 'IMPS',
+    description: 'Immediate settlement, 24×7. Per-transaction ceiling of ₹5,00,000.',
+    maxAmount: 500000,
+    minAmount: 1,
+    roundTheClock: true,
+  },
+  NEFT: {
+    id: 'NEFT',
+    label: 'NEFT',
+    description: 'Batch settlement in half-hourly cycles. No ceiling.',
+    maxAmount: null,
+    minAmount: 1,
+    roundTheClock: true,
+  },
+  RTGS: {
+    id: 'RTGS',
+    label: 'RTGS',
+    description: 'Real-time gross settlement for high value. Minimum ₹2,00,000.',
+    maxAmount: null,
+    minAmount: 200000,
+    roundTheClock: false,
+  },
+};
+
+// ─── Money ───────────────────────────────────────────────────────────────────
+// PRD §4.4 + §6.4: gross, fees, taxes and net are always separate lines.
+// Never a single blended number.
+export interface MoneyBreakdown {
+  sendAmount: number;
+  sendCurrency: SendCurrency;
+  partnerFee: number;
+  pi42Fee: number;
+  /** The published daily rate applied. */
+  fxRate: number;
+  /** The business day the rate belongs to. A rate without a date is meaningless. */
+  fxRateDate: string;
+  /** Gross INR before taxes, i.e. (send - fees) × rate. */
+  grossInr: number;
+  /** TDS on the VDA leg. Affects net economics — PRD §4.4. */
+  taxes: number;
+  netInr: number;
+}
+
+// ─── Timeline ────────────────────────────────────────────────────────────────
+// PRD §6.4: one row per CUSTOMER-VISIBLE state transition. Never an internal stage.
+export type TimelineActor = 'system' | 'user' | 'partner';
+
+export interface TimelineEvent {
   id: string;
+  status: PayoutStatus;
+  at: string;
+  actor: TimelineActor;
+  actorName?: string;
+  /** Inbound credit reference on the collection side, UTR on the INR side. */
+  externalRef?: string;
+  externalRefLabel?: string;
+  note?: string;
+}
+
+// ─── Documents ───────────────────────────────────────────────────────────────
+export type DocumentKind =
+  | 'invoice'
+  | 'contract'
+  | 'id_proof'
+  | 'address_proof'
+  | 'bank_statement'
+  | 'incorporation'
+  | 'licence'
+  | 'ubo_declaration'
+  | 'other';
+
+export interface StoredDocument {
+  id: string;
+  kind: DocumentKind;
+  fileName: string;
+  sizeBytes: number;
+  mimeType: string;
+  uploadedAt: string;
+  uploadedBy: string;
+}
+
+// ─── Compliance ──────────────────────────────────────────────────────────────
+export type ScreeningStatus = 'clear' | 'pending' | 'hit' | 'cleared' | 'escalated' | 'rejected';
+
+export type ScreeningList =
+  | 'OFAC_SDN'
+  | 'UN_CONSOLIDATED'
+  | 'EU_SANCTIONS'
+  | 'UK_HMT'
+  | 'PEP'
+  | 'ADVERSE_MEDIA'
+  | 'INTERNAL_BLOCKLIST';
+
+export interface ScreeningHit {
+  id: string;
+  subjectType: 'sender' | 'beneficiary' | 'payout';
+  subjectId: string;
+  subjectName: string;
+  list: ScreeningList;
+  /** 0–100. Surfaced so a reviewer can judge, per PRD §6.11. */
+  matchStrength: number;
+  matchedFields: string[];
+  /** The underlying record we matched against. */
+  matchedRecord: {
+    name: string;
+    aliases: string[];
+    dateOfBirth?: string;
+    country?: string;
+    listedOn?: string;
+    reference?: string;
+  };
+  status: 'open' | 'cleared' | 'escalated' | 'rejected';
+  raisedAt: string;
+  resolvedAt?: string;
+  resolvedBy?: string;
+  /** Required on every resolution and stored — PRD §6.11. */
+  resolutionReason?: string;
+  payoutId?: string;
+}
+
+export type DocumentRequestStatus = 'open' | 'submitted' | 'accepted' | 'rejected' | 'expired';
+
+export interface DocumentRequest {
+  id: string;
+  subjectType: 'sender' | 'beneficiary' | 'payout';
+  subjectId: string;
+  subjectName: string;
+  requestedItems: string[];
+  reason: string;
+  status: DocumentRequestStatus;
+  raisedAt: string;
+  raisedBy: string;
+  dueAt: string;
+  submittedAt?: string;
+  resolvedAt?: string;
+  uploads: StoredDocument[];
+  reviewerNote?: string;
+}
+
+export interface Hold {
+  id: string;
+  payoutId: string;
+  payoutRef: string;
+  type: 'compliance' | 'operational';
+  reason: string;
+  placedAt: string;
+  placedBy: string;
+  releasedAt?: string;
+  releasedBy?: string;
+  releaseReason?: string;
+}
+
+// ─── Senders ─────────────────────────────────────────────────────────────────
+export type KycStatus =
+  | 'not_started'
+  | 'in_progress'
+  | 'submitted'
+  | 'under_review'
+  | 'approved'
+  | 'rejected'
+  | 'expired';
+
+/** PRD §7.2 — which path was used changes who holds the liability. */
+export type KycPath = 'embed' | 'shared';
+
+export interface SenderLimits {
+  perTransaction: number;
+  daily: number;
+  monthly: number;
+  utilisedDaily: number;
+  utilisedMonthly: number;
+  currency: SendCurrency;
+}
+
+export interface Sender {
+  id: string;
+  partnerRef?: string;
+  name: string;
+  email: string;
+  phone: string;
+  country: string;
+  corridor: Corridor;
+  entityType: 'individual' | 'business';
+  kycStatus: KycStatus;
+  kycPath: KycPath;
+  kycSubmittedAt?: string;
+  kycDecidedAt?: string;
+  kycExpiresAt?: string;
+  /** Masked by default. Revealing is an explicit, logged action — PRD §6.8. */
+  identity: {
+    documentType: string;
+    documentNumber: string;
+    dateOfBirth: string;
+    addressLine: string;
+    city: string;
+    postalCode: string;
+  };
+  /** For KYC-sharing partners: what they sent us vs what our on-ramp decided. */
+  sharedKycPayload?: {
+    submittedFields: string[];
+    submittedAt: string;
+    onRampDecision: 'approved' | 'rejected' | 'pending';
+    onRampDecidedAt?: string;
+    onRampReference: string;
+  };
+  documents: StoredDocument[];
+  screeningStatus: ScreeningStatus;
+  limits: SenderLimits;
+  totalSent: number;
+  payoutCount: number;
+  createdAt: string;
+  lastPayoutAt?: string;
+}
+
+// ─── Beneficiaries ───────────────────────────────────────────────────────────
+export type VerificationState =
+  | 'unverified'
+  | 'pending'
+  | 'verified'
+  | 'name_mismatch'
+  | 'failed';
+
+export interface PennyDropResult {
+  state: VerificationState;
+  /** Name the bank returned for the account. */
+  nameOnAccount?: string;
+  /** 0–100 fuzzy match between the supplied name and the bank's. */
+  nameMatchScore?: number;
+  verifiedAt?: string;
+  reference?: string;
+  failureReason?: string;
+}
+
+/** PRD §6.7 — beneficiary detail changes are a classic fraud vector. */
+export interface BeneficiaryChange {
+  id: string;
+  at: string;
+  by: string;
+  field: string;
+  from: string;
+  to: string;
+}
+
+export interface Beneficiary {
+  id: string;
+  partnerRef?: string;
+  name: string;
   accountNumber: string;
   ifsc: string;
   bankName: string;
-  accountHolderName: string;
-  verified: boolean;
-}
-
-export interface Customer {
-  id: string;
-  merchantId: string;
-  firstName: string;
-  lastName: string;
-  email: string;
-  phone: string;
-  country: string;
-  kycStatus: KYCStatus;
-  isNRI: boolean;
-  bankAccounts: BankAccount[];
+  branch: string;
+  email?: string;
+  phone?: string;
+  /** Declared relationship to the sender, for third-party payouts. */
+  relationship?: string;
+  verification: PennyDropResult;
+  totalSent: number;
+  payoutCount: number;
+  lastUsedAt?: string;
+  changeHistory: BeneficiaryChange[];
+  /** Soft-delete only — referenced by historical payouts, never hard-deleted. */
+  deletedAt?: string;
+  tags: string[];
   createdAt: string;
-  // Hyperverge KYC
-  kycProvider?: 'hyperverge' | 'manual' | null;
-  hypervergeResult?: HypervergeKYCResult;
-  // Liminal Wallet
-  walletAddress?: string;
-  liminalWalletId?: string;
+  createdBy: string;
 }
 
-export interface Transaction {
+// ─── Payouts ─────────────────────────────────────────────────────────────────
+export interface Payout {
   id: string;
-  merchantId: string;
-  customerId: string;
-  customerName: string;
-  type: TransactionType;
-  cryptoToken: CryptoToken;
-  cryptoNetwork: CryptoNetwork;
-  cryptoAmount: number;
-  fiatCurrency: FiatCurrency;
-  fiatAmount: number;
-  exchangeRate: number;
-  platformFee: number;
-  netAmount: number;
-  status: TransactionStatus;
-  bankAccountId: string;
-  bankRef?: string;
-  txnHash?: string;
+  /** The partner's own reference, searchable. */
+  partnerRef?: string;
+  corridor: Corridor;
+  type: PayoutType;
+
+  senderId: string;
+  senderName: string;
+  beneficiaryId: string;
+  beneficiaryName: string;
+  beneficiaryAccountLast4: string;
+  beneficiaryIfsc: string;
+  beneficiaryBank: string;
+  /** Declared relationship for third-party — explicit and logged, never inferred. */
+  declaredRelationship?: string;
+
+  money: MoneyBreakdown;
+
+  status: PayoutStatus;
+  rail: Rail;
+  railOverridden: boolean;
+
+  /** The first thing an Indian beneficiary's bank will ask for — PRD §6.4. */
+  utr?: string;
+  /** External reference for the inbound credit on the collection side. */
+  inboundRef?: string;
+  expectedCompletionAt?: string;
+
+  timeline: TimelineEvent[];
+  documents: StoredDocument[];
+  notes: PayoutNote[];
+
+  screeningStatus: ScreeningStatus;
+  holdIds: string[];
+
+  /** B2B only — PRD §4.2. */
+  invoiceRef?: string;
+  /** Drawn from a pre-defined Pi42 list, recorded against the payout in the API
+   *  logs. NOT surfaced as a user-facing field in the Console or Embed. */
+  purposeCode: string;
+
+  tags: string[];
+  batchId?: string;
+  failureReason?: string;
   createdAt: string;
   updatedAt: string;
-  // Integration fields
-  kytResult?: KYTResult;
-  travelRuleData?: TravelRuleData;
-  fircNumber?: string;
+  createdBy: string;
 }
 
-export interface Merchant {
+export interface PayoutNote {
   id: string;
-  companyName: string;
-  email: string;
-  phone: string;
-  country: string;
-  businessType: string;
-  website: string;
-  estimatedVolume: string;
-  kybStatus: KYBStatus;
-  apiKey: string;
-  clientSecret: string;
-  webhookUrl: string;
-  webhookSecret: string;
-  tier: MerchantTier;
-  poolBalance: number;
-  createdAt: string;
-  // Liminal wallets
-  liminalPoolWalletId?: string;
-  liminalPoolWalletAddress?: string;
-  liminalHotWalletId?: string;
-  liminalHotWalletAddress?: string;
+  body: string;
+  by: string;
+  at: string;
 }
 
-export interface Quote {
-  fromToken: CryptoToken;
-  fromNetwork: CryptoNetwork;
-  toFiat: FiatCurrency;
-  cryptoAmount: number;
-  fiatAmount: number;
-  exchangeRate: number;
-  platformFee: number;
-  feeAmount: number;
-  netFiatAmount: number;
-  expiresAt: string;
-  quoteId: string;
-}
-
-// ─── Hyperverge KYC ──────────────────────────────────────────────────────────
-export type HypervergeDocType = 'aadhaar' | 'pan' | 'passport' | 'driving_license';
-export type HypervergeKYCStatus =
-  | 'pending'
-  | 'processing'
-  | 'auto_approved'
-  | 'auto_declined'
-  | 'needs_review'
-  | 'manually_approved'
-  | 'manually_declined';
-
-export interface HypervergeKYCResult {
-  requestId: string;
-  status: HypervergeKYCStatus;
-  documentType: HypervergeDocType;
-  confidence: number;       // 0–100
-  matchScore: number;       // 0–100
-  livenessScore: number;    // 0–100
-  extractedData: {
-    name: string;
-    dob: string;
-    documentNumber: string;
-    address?: string;
-  };
-  riskFlags: string[];
-  completedAt: string;
-}
-
-// ─── Liminal Wallet / Custody ─────────────────────────────────────────────────
-export interface LiminalWallet {
+// ─── FX ──────────────────────────────────────────────────────────────────────
+// PRD §6.10: the archive is a compliance artifact. Rates are immutable once
+// published; a correction is a NEW entry with a visible supersession note.
+export interface FxRate {
   id: string;
-  walletId: string;            // Liminal internal ID
-  address: string;
-  network: CryptoNetwork;
-  token: CryptoToken;
-  balance: number;
-  type: 'merchant_pool' | 'merchant_hot' | 'customer';
-  ownerId: string;             // merchantId or customerId
-  label: string;
-  createdAt: string;
-  lastActivity?: string;
+  corridor: Corridor;
+  /** YYYY-MM-DD — the business day this rate applies to. */
+  businessDate: string;
+  rate: number;
+  /** Shown alongside ours so the spread can be stated explicitly — PRD §6.10. */
+  midMarketRate: number;
+  publishedAt: string;
+  /** ISO timestamp after which payouts price at the next business day. */
+  cutOffAt: string;
+  isBusinessDay: boolean;
+  /** Non-business days carry the rate that applied, shown explicitly. */
+  carriedFrom?: string;
+  /** Set when this entry supersedes an earlier one. Never an edit in place. */
+  supersedesId?: string;
+  supersessionNote?: string;
+  supersededById?: string;
+  publishedBy: string;
 }
 
-// ─── Chainalysis KYT ──────────────────────────────────────────────────────────
-export type KYTRiskLevel = 'low' | 'medium' | 'high' | 'severe';
-export type KYTAlertCategory =
-  | 'darknet_market'
-  | 'mixer'
-  | 'sanctions'
-  | 'fraud'
-  | 'ransomware'
-  | 'exchange_high_risk'
-  | 'p2p_exchange_high_risk'
-  | 'stolen_funds'
-  | 'other';
+// ─── Balances & treasury ─────────────────────────────────────────────────────
+export interface Balance {
+  currency: SendCurrency | PayoutCurrency;
+  corridor?: Corridor;
+  available: number;
+  pending: number;
+  reserved: number;
+  /** Committed to payouts that have not yet settled. */
+  inFlight: number;
+}
 
-export interface KYTAlert {
-  category: KYTAlertCategory;
-  severity: KYTRiskLevel;
+export interface VirtualAccount {
+  id: string;
+  corridor: Corridor;
+  currency: SendCurrency;
+  accountName: string;
+  accountNumber: string;
+  routingNumber?: string;
+  iban?: string;
+  swift?: string;
+  bankName: string;
+  bankAddress: string;
+  reference: string;
+}
+
+export interface StatementEntry {
+  id: string;
+  at: string;
+  direction: 'credit' | 'debit';
   description: string;
-  exposure: number;            // % of funds from this category
+  reference: string;
+  amount: number;
+  currency: SendCurrency | PayoutCurrency;
+  runningBalance: number;
+  payoutId?: string;
+  batchId?: string;
 }
 
-export interface KYTResult {
-  transactionId: string;
-  chainalysisId: string;
-  riskScore: number;           // 0–10
-  riskLevel: KYTRiskLevel;
-  alerts: KYTAlert[];
-  clusterName?: string;
-  screenedAt: string;
-  status: 'pending' | 'passed' | 'flagged' | 'blocked';
-  requiresReview: boolean;
+// ─── Bulk payouts ────────────────────────────────────────────────────────────
+export type BatchStatus =
+  | 'draft'
+  | 'validating'
+  | 'validated'
+  | 'pending_approval'
+  | 'approved'
+  | 'executing'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export interface RowIssue {
+  level: 'error' | 'warning';
+  field: string;
+  message: string;
 }
 
-// ─── Notabene Travel Rule ─────────────────────────────────────────────────────
-export type TravelRuleStatus = 'not_required' | 'pending' | 'compliant' | 'blocked' | 'exempted';
-
-export interface VASPInfo {
-  did: string;
-  name: string;
-  jurisdiction: string;
-  leiCode?: string;
-  website?: string;
-}
-
-export interface IVMS101Data {
-  originatorName: string;
-  originatorAccount: string;
-  originatorAddress: string;
-  originatorCountry: string;
-  originatorDOB: string;
+export interface BatchRow {
+  rowId: string;
+  lineNo: number;
   beneficiaryName: string;
-  beneficiaryAccount: string;
-  beneficiaryCountry: string;
+  accountNumber: string;
+  ifsc: string;
+  amount: number;
+  reference?: string;
+  issues: RowIssue[];
+  status: 'pending' | 'processing' | 'paid' | 'failed' | 'skipped';
+  payoutId?: string;
+  utr?: string;
+  error?: string;
 }
 
-export interface TravelRuleData {
-  transactionId: string;
-  notabeneId: string;
-  status: TravelRuleStatus;
-  threshold: number;           // 1000 USD
-  amountUSD: number;
-  required: boolean;
-  ivms101: IVMS101Data | null;
-  sentAt?: string;
-  counterpartyVASP?: VASPInfo;
+export interface BulkBatch {
+  id: string;
+  name: string;
+  corridor: Corridor;
+  status: BatchStatus;
+  rows: BatchRow[];
+  totalSendAmount: number;
+  sendCurrency: SendCurrency;
+  totalNetInr: number;
+  totalFees: number;
+  fxRate: number;
+  fxRateDate: string;
+  validCount: number;
+  warningCount: number;
+  errorCount: number;
+  paidCount: number;
+  failedCount: number;
+  uploadedBy: string;
+  uploadedAt: string;
+  /** Maker-checker: the uploader may not approve above this amount. */
+  approvalThreshold: number;
+  approvedBy?: string;
+  approvedAt?: string;
+  executedAt?: string;
+  completedAt?: string;
+  fileName?: string;
+  /** Recurring template this batch was created from. */
+  templateId?: string;
+  scheduledFor?: string;
 }
 
-// ─── Team ──────────────────────────────────────────────────────────────────────
-export type TeamRole = 'owner' | 'admin' | 'operations' | 'finance' | 'readonly';
+export interface BatchTemplate {
+  id: string;
+  name: string;
+  corridor: Corridor;
+  beneficiaryIds: string[];
+  schedule: 'monthly' | 'fortnightly' | 'weekly' | 'manual';
+  dayOfMonth?: number;
+  lastRunAt?: string;
+  nextRunAt?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+// ─── Reconciliation ──────────────────────────────────────────────────────────
+export interface SettlementBatch {
+  id: string;
+  period: string;
+  corridor: Corridor;
+  expectedAmount: number;
+  actualAmount: number;
+  currency: SendCurrency;
+  matchedCount: number;
+  unmatchedCount: number;
+  status: 'open' | 'balanced' | 'discrepancy' | 'closed';
+  settledAt: string;
+}
+
+export interface ReconItem {
+  id: string;
+  settlementBatchId: string;
+  kind: 'payout' | 'credit' | 'fee';
+  reference: string;
+  description: string;
+  expected: number;
+  actual: number;
+  currency: SendCurrency | PayoutCurrency;
+  status: 'matched' | 'unmatched' | 'manually_matched';
+  suggestedMatchId?: string;
+  suggestedMatchLabel?: string;
+  matchedBy?: string;
+  matchedAt?: string;
+  payoutId?: string;
+}
+
+export interface FeeReconLine {
+  id: string;
+  period: string;
+  description: string;
+  contractedRate: string;
+  contractedAmount: number;
+  chargedAmount: number;
+  currency: SendCurrency;
+  variance: number;
+}
+
+// ─── Developers ──────────────────────────────────────────────────────────────
+export interface ApiKey {
+  id: string;
+  name: string;
+  environment: Environment;
+  /** Displayed prefix. The full secret is shown exactly once, on creation. */
+  prefix: string;
+  lastFour: string;
+  createdAt: string;
+  createdBy: string;
+  lastUsedAt?: string;
+  revokedAt?: string;
+  ipAllowlist: string[];
+}
+
+export interface WebhookEndpoint {
+  id: string;
+  url: string;
+  environment: Environment;
+  events: string[];
+  signingSecret: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export type WebhookDeliveryStatus = 'succeeded' | 'failed' | 'retrying' | 'pending';
+
+export interface WebhookDelivery {
+  id: string;
+  endpointId: string;
+  event: string;
+  url: string;
+  payload: string;
+  responseCode?: number;
+  responseBody?: string;
+  attempts: number;
+  status: WebhookDeliveryStatus;
+  durationMs: number;
+  at: string;
+  replayedFrom?: string;
+}
+
+export interface ApiRequestLog {
+  id: string;
+  method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  path: string;
+  statusCode: number;
+  durationMs: number;
+  at: string;
+  environment: Environment;
+  apiKeyId: string;
+  requestBody?: string;
+  responseBody?: string;
+  /** Maps to our logs — surfaced on every error, PRD §8.1. */
+  supportRef: string;
+}
+
+/** PRD §6.13 — deterministic, documented test triggers. */
+export type SandboxTrigger =
+  | 'force_status'
+  | 'simulate_bank_rejection'
+  | 'simulate_partial_funding'
+  | 'simulate_over_funding'
+  | 'simulate_screening_hit'
+  | 'seed_test_data';
+
+// ─── Organisation, team, roles ───────────────────────────────────────────────
+// PRD §6.14 — v1 roles.
+export type Role =
+  | 'admin'
+  | 'operator'
+  | 'approver'
+  | 'compliance'
+  | 'finance'
+  | 'developer'
+  | 'readonly';
+
+export interface RoleMeta {
+  id: Role;
+  label: string;
+  description: string;
+  /** MFA is mandatory for Admin and Approver — PRD §8.5. */
+  mfaRequired: boolean;
+}
+
+export const ROLES: Record<Role, RoleMeta> = {
+  admin: { id: 'admin', label: 'Admin', description: 'Full access including team, keys and billing.', mfaRequired: true },
+  operator: { id: 'operator', label: 'Operator', description: 'Create and manage payouts and beneficiaries.', mfaRequired: false },
+  approver: { id: 'approver', label: 'Approver', description: 'Approve batches above the maker-checker threshold.', mfaRequired: true },
+  compliance: { id: 'compliance', label: 'Compliance', description: 'Screening queue, document requests, holds and extracts.', mfaRequired: false },
+  finance: { id: 'finance', label: 'Finance', description: 'Read access plus reports, reconciliation and statements.', mfaRequired: false },
+  developer: { id: 'developer', label: 'Developer', description: 'API keys, webhooks and logs.', mfaRequired: false },
+  readonly: { id: 'readonly', label: 'Read-only', description: 'View-only across the Console.', mfaRequired: false },
+};
+
+/** Console sections, used to drive role gating. */
+export type ConsoleSection =
+  | 'home'
+  | 'payouts'
+  | 'payouts.create'
+  | 'payouts.approve'
+  | 'beneficiaries'
+  | 'senders'
+  | 'balances'
+  | 'fx'
+  | 'compliance'
+  | 'reconciliation'
+  | 'reports'
+  | 'developers'
+  | 'settings'
+  | 'settings.team';
 
 export interface TeamMember {
   id: string;
   name: string;
   email: string;
-  role: TeamRole;
+  role: Role;
   status: 'active' | 'invited' | 'suspended';
-  lastActive: string;
-  createdAt: string;
+  mfaEnabled: boolean;
+  lastActiveAt: string;
+  invitedAt: string;
+  invitedBy: string;
 }
 
-// ─── Audit Log ────────────────────────────────────────────────────────────────
-export type AuditAction =
-  | 'merchant_onboarded'
-  | 'kyb_approved'
-  | 'customer_created'
-  | 'kyc_initiated'
-  | 'kyc_approved'
-  | 'kyc_declined'
-  | 'transaction_created'
-  | 'transaction_completed'
-  | 'transaction_failed'
-  | 'kyt_screened'
-  | 'kyt_flagged'
-  | 'kyt_blocked'
-  | 'travel_rule_sent'
-  | 'travel_rule_compliant'
-  | 'api_key_rotated'
-  | 'webhook_configured'
-  | 'team_member_added'
-  | 'team_member_removed'
-  | 'pool_topup_requested'
-  | 'pool_topup_completed'
-  | 'bulk_payment_created'
-  | 'bulk_payment_completed'
-  | 'report_generated'
-  | 'wallet_generated'
-  | 'beneficiary_created';
+export type KybSectionStatus =
+  | 'not_started'
+  | 'in_progress'
+  | 'submitted'
+  | 'under_review'
+  | 'needs_attention'
+  | 'approved';
 
-export interface AuditLog {
+export interface KybSection {
   id: string;
-  action: AuditAction;
-  actor: string;               // email or 'system'
-  entityType: 'merchant' | 'customer' | 'transaction' | 'team' | 'system' | 'wallet' | 'compliance';
+  label: string;
+  description: string;
+  status: KybSectionStatus;
+  /** On `needs_attention`, states exactly what is wrong — PRD §6.1. */
+  attentionReason?: string;
+  requiredDocuments: string[];
+  uploadedDocuments: StoredDocument[];
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface Organisation {
+  id: string;
+  legalName: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  country: string;
+  website: string;
+  entityType: string;
+  corridorsEnabled: Corridor[];
+  tier: 'starter' | 'growth' | 'enterprise';
+  /** Overall KYB rollup, derived from the sections. */
+  kybStatus: KybSectionStatus;
+  kybSections: KybSection[];
+  /** PRD §6.1 go-live gate. */
+  sandboxPayoutsCompleted: PayoutType[];
+  productionEnabled: boolean;
+  brandColor: string;
+  logoUrl?: string;
+  createdAt: string;
+  limits: {
+    perTransaction: number;
+    daily: number;
+    makerCheckerThreshold: number;
+    currency: SendCurrency;
+  };
+  feeSchedule: {
+    percentage: number;
+    fixedFee: number;
+    currency: SendCurrency;
+    tierLabel: string;
+  };
+}
+
+// ─── Audit ───────────────────────────────────────────────────────────────────
+export interface AuditEntry {
+  id: string;
+  action: string;
+  category: 'payout' | 'beneficiary' | 'sender' | 'compliance' | 'team' | 'developer' | 'org' | 'batch' | 'fx';
+  actor: string;
+  actorRole?: Role;
+  entityType: string;
   entityId: string;
   description: string;
-  metadata: Record<string, string | number | boolean>;
+  /** PRD §6.14 — before/after values on every state-changing action. */
+  before?: Record<string, string | number | boolean | null>;
+  after?: Record<string, string | number | boolean | null>;
   ipAddress: string;
-  timestamp: string;
-}
-
-// ─── Beneficiary ─────────────────────────────────────────────────────────────
-export interface Beneficiary {
-  id: string;
-  merchantId: string;
-  name: string;
-  email?: string;
-  phone?: string;
-  country: string;
-  bankAccounts: BankAccount[];
-  relationship: 'employee' | 'vendor' | 'freelancer' | 'partner' | 'other';
-  kycStatus: KYCStatus;
-  totalPaid: number;
-  transactionCount: number;
-  createdAt: string;
-  notes?: string;
-}
-
-// ─── Bulk Payment ─────────────────────────────────────────────────────────────
-export type BulkJobStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'partial';
-
-export interface BulkPaymentRow {
-  rowId: string;
-  beneficiaryName: string;
-  accountNumber: string;
-  ifsc: string;
-  bankName: string;
-  amount: number;
-  token: CryptoToken;
-  status: 'pending' | 'processing' | 'completed' | 'failed';
-  transactionId?: string;
-  error?: string;
-}
-
-export interface BulkPaymentJob {
-  id: string;
-  merchantId: string;
-  name: string;
-  status: BulkJobStatus;
-  totalRows: number;
-  processedRows: number;
-  successRows: number;
-  failedRows: number;
-  totalAmount: number;
-  token: CryptoToken;
-  createdAt: string;
-  completedAt?: string;
-  rows: BulkPaymentRow[];
-}
-
-// ─── Pool Top-up ──────────────────────────────────────────────────────────────
-export type TopupStatus = 'awaiting_deposit' | 'detected' | 'confirming' | 'credited' | 'expired';
-
-export interface PoolTopup {
-  id: string;
-  merchantId: string;
-  amount: number;
-  token: CryptoToken;
-  network: CryptoNetwork;
-  depositAddress: string;
-  txHash?: string;
-  status: TopupStatus;
-  createdAt: string;
-  expiresAt: string;
-  confirmedAt?: string;
-  confirmations?: number;
+  environment: Environment;
+  at: string;
 }
 
 // ─── Reports ─────────────────────────────────────────────────────────────────
-export type ReportType = 'settlement' | 'firc_bundle' | 'transaction_summary' | 'compliance_summary' | 'reconciliation';
-export type ReportStatus = 'generating' | 'ready' | 'failed';
+export type ReportType =
+  | 'statement'
+  | 'payout_export'
+  | 'reconciliation_pack'
+  | 'compliance_extract'
+  | 'fx_archive'
+  | 'sender_kyc_export';
+
 export type ReportFormat = 'pdf' | 'csv' | 'xlsx';
+export type ReportStatus = 'queued' | 'generating' | 'ready' | 'failed';
 
 export interface Report {
   id: string;
-  merchantId: string;
   type: ReportType;
   name: string;
   periodFrom: string;
   periodTo: string;
-  status: ReportStatus;
-  fileSize?: string;
-  transactionCount?: number;
-  totalVolume?: number;
-  generatedAt?: string;
-  createdAt: string;
+  corridor?: Corridor;
   format: ReportFormat;
-}
-
-// ─── Webhook Delivery ─────────────────────────────────────────────────────────
-export type WebhookDeliveryStatus = 'success' | 'failed' | 'retrying' | 'pending';
-
-export interface WebhookDelivery {
-  id: string;
-  merchantId: string;
-  event: string;
-  url: string;
-  status: WebhookDeliveryStatus;
-  statusCode?: number;
-  attempts: number;
-  duration?: number;           // ms
-  requestBody: string;
-  responseBody?: string;
+  status: ReportStatus;
+  rowCount?: number;
+  fileSize?: string;
   createdAt: string;
-  lastAttemptAt: string;
+  generatedAt?: string;
+  requestedBy: string;
+  failureReason?: string;
+  /** Scheduled exports — PRD §6.9 / Phase 2. */
+  scheduleId?: string;
 }
 
-// ─── Notification Preference ──────────────────────────────────────────────────
+export interface ReportSchedule {
+  id: string;
+  reportType: ReportType;
+  format: ReportFormat;
+  cadence: 'daily' | 'weekly' | 'monthly';
+  dayOfMonth?: number;
+  dayOfWeek?: number;
+  recipients: string[];
+  active: boolean;
+  lastRunAt?: string;
+  nextRunAt: string;
+  createdBy: string;
+}
+
+// ─── Saved views & table prefs ───────────────────────────────────────────────
+// PRD §6.3 — filters are URL-encoded so a view can be shared as a link.
+export interface PayoutFilters {
+  status?: PayoutStatus[];
+  corridor?: Corridor[];
+  type?: PayoutType[];
+  rail?: Rail[];
+  senderId?: string;
+  beneficiaryId?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  amountMin?: number;
+  amountMax?: number;
+  tags?: string[];
+  q?: string;
+}
+
+export interface SavedView {
+  id: string;
+  name: string;
+  filters: PayoutFilters;
+  /** Column ids, in order. */
+  columns?: string[];
+  createdBy: string;
+  createdAt: string;
+  shared: boolean;
+}
+
+// ─── Notifications ───────────────────────────────────────────────────────────
 export interface NotificationPreference {
   event: string;
   label: string;
   category: string;
+  description: string;
   email: boolean;
-  sms: boolean;
   webhook: boolean;
 }
 
-// ─── Integration Status ───────────────────────────────────────────────────────
-export type IntegrationProvider = 'hyperverge' | 'liminal' | 'chainalysis' | 'notabene';
+// ─── Alerts (Home) ───────────────────────────────────────────────────────────
+export type AlertSeverity = 'critical' | 'warning' | 'info';
 
-export interface IntegrationStatus {
-  provider: IntegrationProvider;
-  name: string;
-  status: 'connected' | 'degraded' | 'disconnected';
-  lastPing: string;
-  apiCallsToday: number;
-  successRate: number;
-  latencyMs: number;
-}
-
-// ─── Exchange Rate ─────────────────────────────────────────────────────────────
-export interface ExchangeRatePoint {
-  time: string;
-  rate: number;
-  volume: number;
+export interface ConsoleAlert {
+  id: string;
+  severity: AlertSeverity;
+  title: string;
+  detail: string;
+  /** Every alert links to the exact screen that resolves it — PRD §6.2. */
+  href: string;
+  actionLabel: string;
+  count?: number;
 }

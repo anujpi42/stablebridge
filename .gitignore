@@ -3,3 +3,8 @@
 node_modules
 dist/
 .vercel
+# Verification output
+typecheck.log
+leakcheck.log
+serve.log
+pi42-console-netlify.zip

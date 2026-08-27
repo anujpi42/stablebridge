@@ -1,46 +1,82 @@
 import React from 'react';
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppProvider, useApp } from './context/AppContext';
+
 import Landing from './pages/Landing';
 import Onboarding from './pages/Onboarding';
-import Dashboard from './pages/Dashboard';
-import Overview from './pages/dashboard/Overview';
-import Customers from './pages/dashboard/Customers';
-import Transactions from './pages/dashboard/Transactions';
-import Settings from './pages/dashboard/Settings';
-import Compliance from './pages/dashboard/Compliance';
-import Wallets from './pages/dashboard/Wallets';
-import BulkPayments from './pages/dashboard/BulkPayments';
-import Team from './pages/dashboard/Team';
-import AuditLogs from './pages/dashboard/AuditLogs';
-import Beneficiaries from './pages/dashboard/Beneficiaries';
-import Reports from './pages/dashboard/Reports';
+import ConsoleLayout from './pages/ConsoleLayout';
 
-function ProtectedRoute({ children }: { children: React.ReactNode }) {
+import Home from './pages/console/Home';
+import Payouts from './pages/console/Payouts';
+import PayoutDetail from './pages/console/PayoutDetail';
+import NewPayout from './pages/console/NewPayout';
+import BulkPayouts from './pages/console/BulkPayouts';
+import Beneficiaries from './pages/console/Beneficiaries';
+import Senders from './pages/console/Senders';
+import Balances from './pages/console/Balances';
+import Fx from './pages/console/Fx';
+import Compliance from './pages/console/Compliance';
+import Reconciliation from './pages/console/Reconciliation';
+import Reports from './pages/console/Reports';
+import Developers from './pages/console/Developers';
+import Settings from './pages/console/Settings';
+
+import ChainView from './pages/internal/ChainView';
+
+/**
+ * Blocks a redirect decision until the session has been read from storage.
+ * Without this, a hard load of a deep link — including the shareable filtered
+ * payout URLs of PRD §6.3 — bounces to the landing page before restore runs.
+ */
+function Hydrating() {
+  return (
+    <div className="min-h-screen bg-slate-50 flex items-center justify-center">
+      <div className="w-6 h-6 border-2 border-slate-200 border-t-brand-700 rounded-full animate-spin" />
+      <span className="sr-only">Restoring your session</span>
+    </div>
+  );
+}
+
+function RequireAuth({ children }: { children: React.ReactNode }) {
   const { state } = useApp();
-  if (!state.isAuthenticated) return <Navigate to="/" replace />;
+  if (!state.hydrated) return <Hydrating />;
+  if (!state.authenticated) return <Navigate to="/" replace />;
   return <>{children}</>;
 }
 
 function AppRoutes() {
   const { state } = useApp();
+
+  if (!state.hydrated) return <Hydrating />;
+
   return (
     <Routes>
-      <Route path="/" element={state.isAuthenticated ? <Navigate to="/dashboard" replace /> : <Landing />} />
-      <Route path="/onboarding" element={state.isAuthenticated ? <Navigate to="/dashboard" replace /> : <Onboarding />} />
-      <Route path="/dashboard" element={<ProtectedRoute><Dashboard /></ProtectedRoute>}>
-        <Route index element={<Overview />} />
-        <Route path="customers" element={<Customers />} />
-        <Route path="transactions" element={<Transactions />} />
-        <Route path="compliance" element={<Compliance />} />
-        <Route path="wallets" element={<Wallets />} />
-        <Route path="bulk-payments" element={<BulkPayments />} />
+      <Route path="/" element={state.authenticated ? <Navigate to="/console" replace /> : <Landing />} />
+      <Route
+        path="/signup"
+        element={state.authenticated ? <Navigate to="/console" replace /> : <Onboarding />}
+      />
+
+      <Route path="/console" element={<RequireAuth><ConsoleLayout /></RequireAuth>}>
+        <Route index element={<Home />} />
+        <Route path="payouts" element={<Payouts />} />
+        <Route path="payouts/new" element={<NewPayout />} />
+        <Route path="payouts/:payoutId" element={<PayoutDetail />} />
+        <Route path="bulk" element={<BulkPayouts />} />
         <Route path="beneficiaries" element={<Beneficiaries />} />
+        <Route path="senders" element={<Senders />} />
+        <Route path="balances" element={<Balances />} />
+        <Route path="fx" element={<Fx />} />
+        <Route path="compliance" element={<Compliance />} />
+        <Route path="reconciliation" element={<Reconciliation />} />
         <Route path="reports" element={<Reports />} />
-        <Route path="team" element={<Team />} />
-        <Route path="audit-logs" element={<AuditLogs />} />
+        <Route path="developers" element={<Developers />} />
         <Route path="settings" element={<Settings />} />
       </Route>
+
+      {/* Pi42 internal — not a partner surface. */}
+      <Route path="/internal/chain" element={<RequireAuth><ChainView /></RequireAuth>} />
+
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

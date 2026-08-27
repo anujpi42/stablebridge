@@ -1,0 +1,45 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  # Vite 5 requires Node 18+. Pinned so a Netlify default change cannot break the build.
+  NODE_VERSION = "20"
+  # Netlify sets NODE_ENV=production, which makes `npm ci` skip devDependencies.
+  # This build needs them — vite, typescript and tailwind all live there.
+  NPM_FLAGS = "--include=dev"
+
+# ─── SPA fallback ────────────────────────────────────────────────────────────
+# The Console is a client-routed single-page app. Without this, a hard load of
+# any deep link — /console/payouts/po_7F3K2QD9, or the URL-encoded filter views
+# that PRD §6.3 expects people to paste into Slack — returns a 404 from the CDN
+# before React ever boots.
+#
+# Must be the LAST rule: Netlify applies redirects in order, and a catch-all
+# placed earlier would swallow everything below it.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# ─── Headers ─────────────────────────────────────────────────────────────────
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=(), payment=()"
+
+# Vite emits content-hashed filenames, so assets are safe to cache immutably.
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# The HTML shell must never be cached, or a deploy ships new assets that the
+# stale shell does not reference.
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"

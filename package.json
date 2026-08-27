@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "typecheck": "node scripts/typecheck.cjs",
+    "check:leak": "node scripts/check-leak.cjs",
+    "verify": "node scripts/typecheck.cjs && node scripts/check-leak.cjs"
   },
   "dependencies": {
     "react": "^18.3.1",

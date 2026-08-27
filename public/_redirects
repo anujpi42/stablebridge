@@ -1,0 +1,4 @@
+# SPA fallback. Netlify honours this file for every deploy type, including
+# manual zip/drag-drop deploys where netlify.toml is not applied.
+# Keep in sync with the [[redirects]] block in netlify.toml.
+/*    /index.html   200

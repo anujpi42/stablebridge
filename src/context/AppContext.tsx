@@ -1,458 +1,528 @@
-import React, { createContext, useContext, useReducer, useEffect } from 'react';
-import {
-  Merchant, Customer, Transaction, TransactionStatus, TERMINAL_STATES,
-  Beneficiary, BulkPaymentJob, BulkPaymentRow, TeamMember, AuditLog,
-  PoolTopup, Report, WebhookDelivery, LiminalWallet, KYTResult,
-  TravelRuleData, NotificationPreference, IntegrationStatus,
+import React, { createContext, useContext, useEffect, useMemo, useReducer } from 'react';
+import type {
+  ApiKey, ApiRequestLog, AuditEntry, Balance, Beneficiary, BulkBatch, BatchTemplate,
+  ConsoleAlert, DocumentRequest, Environment, FxRate, Hold, NotificationPreference,
+  Organisation, Payout, PayoutStatus, ReconItem, Report, ReportSchedule, Role,
+  SavedView, ScreeningHit, Sender, SettlementBatch, StatementEntry, TeamMember,
+  FeeReconLine, VirtualAccount, WebhookDelivery, WebhookEndpoint,
 } from '../types';
-import { generateSeedData } from '../utils/helpers';
+import type { ChainLeg, CustodyWallet, OtcFill } from '../types/internal';
+import { generateSeed, buildAlerts } from '../lib/seed';
+import type { TimeZoneMode } from '../lib/time';
 
-// ─── State ────────────────────────────────────────────────────────────────────
-interface AppState {
-  merchant: Merchant | null;
-  customers: Customer[];
-  transactions: Transaction[];
-  isAuthenticated: boolean;
-  // New entities
+// ─── State ───────────────────────────────────────────────────────────────────
+export interface AppState {
+  authenticated: boolean;
+  /**
+   * False until the localStorage read has run. Route guards must wait for this,
+   * otherwise a hard load of a deep link (the shareable filter URLs in §6.3)
+   * redirects to the landing page before the session is restored.
+   */
+  hydrated: boolean;
+  /** Global sandbox/production switch — PRD §5. */
+  environment: Environment;
+  /** The signed-in user's role, used for gating. Switchable in the demo. */
+  currentRole: Role;
+  currentUserEmail: string;
+  timezoneMode: TimeZoneMode;
+  /** Identity fields revealed this session, for the logged-reveal rule (§6.8). */
+  revealedSenders: string[];
+
+  organisation: Organisation | null;
+  senders: Sender[];
   beneficiaries: Beneficiary[];
-  bulkJobs: BulkPaymentJob[];
-  teamMembers: TeamMember[];
-  auditLogs: AuditLog[];
-  poolTopups: PoolTopup[];
-  reports: Report[];
+  payouts: Payout[];
+  fxArchive: FxRate[];
+  balances: Balance[];
+  virtualAccounts: VirtualAccount[];
+  statement: StatementEntry[];
+  batches: BulkBatch[];
+  templates: BatchTemplate[];
+  screeningHits: ScreeningHit[];
+  documentRequests: DocumentRequest[];
+  holds: Hold[];
+  settlements: SettlementBatch[];
+  reconItems: ReconItem[];
+  feeRecon: FeeReconLine[];
+  apiKeys: ApiKey[];
+  webhookEndpoints: WebhookEndpoint[];
   webhookDeliveries: WebhookDelivery[];
-  wallets: LiminalWallet[];
-  kytResults: KYTResult[];
-  travelRuleData: TravelRuleData[];
+  apiLogs: ApiRequestLog[];
+  team: TeamMember[];
+  audit: AuditEntry[];
+  reports: Report[];
+  schedules: ReportSchedule[];
+  savedViews: SavedView[];
   notificationPrefs: NotificationPreference[];
-  integrationStatuses: IntegrationStatus[];
+
+  // Internal admin only — never read from src/pages/console/*.
+  chainLegs: ChainLeg[];
+  custodyWallets: CustodyWallet[];
+  otcFills: OtcFill[];
 }
 
-// ─── Actions ──────────────────────────────────────────────────────────────────
-type Action =
-  | { type: 'SET_MERCHANT'; payload: Merchant }
-  | { type: 'UPDATE_MERCHANT'; payload: Partial<Merchant> }
-  | { type: 'ADD_CUSTOMER'; payload: Customer }
-  | { type: 'UPDATE_CUSTOMER'; payload: Customer }
-  | { type: 'ADD_TRANSACTION'; payload: Transaction }
-  | { type: 'UPDATE_TRANSACTION'; payload: Transaction }
-  | { type: 'UPDATE_POOL_BALANCE'; payload: number }
-  | { type: 'ADD_BENEFICIARY'; payload: Beneficiary }
-  | { type: 'UPDATE_BENEFICIARY'; payload: Beneficiary }
-  | { type: 'REMOVE_BENEFICIARY'; payload: string }
-  | { type: 'ADD_BULK_JOB'; payload: BulkPaymentJob }
-  | { type: 'UPDATE_BULK_JOB'; payload: BulkPaymentJob }
-  | { type: 'ADD_TEAM_MEMBER'; payload: TeamMember }
-  | { type: 'UPDATE_TEAM_MEMBER'; payload: TeamMember }
-  | { type: 'REMOVE_TEAM_MEMBER'; payload: string }
-  | { type: 'ADD_AUDIT_LOG'; payload: AuditLog }
-  | { type: 'ADD_POOL_TOPUP'; payload: PoolTopup }
-  | { type: 'UPDATE_POOL_TOPUP'; payload: PoolTopup }
-  | { type: 'ADD_REPORT'; payload: Report }
-  | { type: 'UPDATE_REPORT'; payload: Report }
-  | { type: 'ADD_WEBHOOK_DELIVERY'; payload: WebhookDelivery }
-  | { type: 'ADD_WALLET'; payload: LiminalWallet }
-  | { type: 'UPDATE_WALLET'; payload: LiminalWallet }
-  | { type: 'SET_KYT_RESULT'; payload: KYTResult }
-  | { type: 'SET_TRAVEL_RULE_DATA'; payload: TravelRuleData }
-  | { type: 'UPDATE_NOTIFICATION_PREFS'; payload: NotificationPreference[] }
-  | { type: 'UPDATE_INTEGRATION_STATUS'; payload: IntegrationStatus }
-  | { type: 'LOGOUT' }
-  | { type: 'LOAD_STATE'; payload: AppState };
-
-// ─── Initial State ─────────────────────────────────────────────────────────────
-const DEFAULT_NOTIFICATION_PREFS: NotificationPreference[] = [
-  { event: 'transaction.completed', label: 'Transaction Completed', category: 'Transactions', email: true, sms: false, webhook: true },
-  { event: 'transaction.failed', label: 'Transaction Failed', category: 'Transactions', email: true, sms: true, webhook: true },
-  { event: 'transaction.kyt_flagged', label: 'KYT Alert Flagged', category: 'Compliance', email: true, sms: true, webhook: true },
-  { event: 'transaction.travel_rule', label: 'Travel Rule Required', category: 'Compliance', email: true, sms: false, webhook: true },
-  { event: 'customer.kyc_approved', label: 'KYC Approved', category: 'Customers', email: true, sms: false, webhook: true },
-  { event: 'customer.kyc_rejected', label: 'KYC Rejected', category: 'Customers', email: true, sms: false, webhook: true },
-  { event: 'pool.low_balance', label: 'Low Pool Balance', category: 'Wallet', email: true, sms: true, webhook: false },
-  { event: 'pool.topup_credited', label: 'Pool Top-up Credited', category: 'Wallet', email: true, sms: false, webhook: true },
-  { event: 'bulk.completed', label: 'Bulk Payment Completed', category: 'Bulk Payments', email: true, sms: false, webhook: true },
-];
-
-const DEFAULT_INTEGRATION_STATUSES: IntegrationStatus[] = [
-  { provider: 'hyperverge', name: 'Hyperverge KYC', status: 'connected', lastPing: new Date().toISOString(), apiCallsToday: 47, successRate: 98.9, latencyMs: 312 },
-  { provider: 'liminal', name: 'Liminal Custody', status: 'connected', lastPing: new Date().toISOString(), apiCallsToday: 103, successRate: 100, latencyMs: 189 },
-  { provider: 'chainalysis', name: 'Chainalysis KYT', status: 'connected', lastPing: new Date().toISOString(), apiCallsToday: 29, successRate: 99.7, latencyMs: 445 },
-  { provider: 'notabene', name: 'Notabene Travel Rule', status: 'connected', lastPing: new Date().toISOString(), apiCallsToday: 18, successRate: 100, latencyMs: 278 },
-];
-
-const initialState: AppState = {
-  merchant: null,
-  customers: [],
-  transactions: [],
-  isAuthenticated: false,
-  beneficiaries: [],
-  bulkJobs: [],
-  teamMembers: [],
-  auditLogs: [],
-  poolTopups: [],
-  reports: [],
-  webhookDeliveries: [],
-  wallets: [],
-  kytResults: [],
-  travelRuleData: [],
-  notificationPrefs: DEFAULT_NOTIFICATION_PREFS,
-  integrationStatuses: DEFAULT_INTEGRATION_STATUSES,
+const EMPTY: AppState = {
+  authenticated: false,
+  hydrated: false,
+  environment: 'sandbox',
+  currentRole: 'admin',
+  currentUserEmail: 'anuj@pi42.com',
+  timezoneMode: 'local',
+  revealedSenders: [],
+  organisation: null,
+  senders: [], beneficiaries: [], payouts: [], fxArchive: [], balances: [],
+  virtualAccounts: [], statement: [], batches: [], templates: [],
+  screeningHits: [], documentRequests: [], holds: [], settlements: [],
+  reconItems: [], feeRecon: [], apiKeys: [], webhookEndpoints: [],
+  webhookDeliveries: [], apiLogs: [], team: [], audit: [], reports: [],
+  schedules: [], savedViews: [], notificationPrefs: [],
+  chainLegs: [], custodyWallets: [], otcFills: [],
 };
 
-// ─── Reducer ──────────────────────────────────────────────────────────────────
+// ─── Actions ─────────────────────────────────────────────────────────────────
+export type Action =
+  | { type: 'BOOTSTRAP'; organisation?: Partial<Organisation> }
+  | { type: 'LOAD'; state: AppState }
+  | { type: 'HYDRATED' }
+  | { type: 'SIGN_OUT' }
+  | { type: 'SET_ENVIRONMENT'; environment: Environment }
+  | { type: 'SET_ROLE'; role: Role }
+  | { type: 'SET_TIMEZONE'; mode: TimeZoneMode }
+  | { type: 'REVEAL_SENDER'; senderId: string }
+  | { type: 'UPDATE_ORG'; patch: Partial<Organisation> }
+  | { type: 'ADD_PAYOUT'; payout: Payout }
+  | { type: 'UPDATE_PAYOUT'; id: string; patch: Partial<Payout> }
+  /** Advance a payout and append the matching customer-visible timeline event. */
+  | {
+      type: 'ADVANCE_PAYOUT';
+      id: string;
+      status: PayoutStatus;
+      note: string;
+      externalRef?: string;
+      externalRefLabel?: string;
+      utr?: string;
+      inboundRef?: string;
+    }
+  | { type: 'ADD_SENDER'; sender: Sender }
+  | { type: 'UPDATE_SENDER'; id: string; patch: Partial<Sender> }
+  | { type: 'ADD_BENEFICIARY'; beneficiary: Beneficiary }
+  | { type: 'UPDATE_BENEFICIARY'; id: string; patch: Partial<Beneficiary>; changedBy?: string }
+  | { type: 'SOFT_DELETE_BENEFICIARY'; id: string }
+  | { type: 'ADD_BATCH'; batch: BulkBatch }
+  | { type: 'UPDATE_BATCH'; id: string; patch: Partial<BulkBatch> }
+  | { type: 'RESOLVE_HIT'; id: string; status: ScreeningHit['status']; reason: string; by: string }
+  | { type: 'RELEASE_HOLD'; id: string; by: string; reason: string }
+  | { type: 'SUBMIT_DOCUMENT_REQUEST'; id: string; uploads: DocumentRequest['uploads'] }
+  | { type: 'MATCH_RECON_ITEM'; id: string; by: string }
+  | { type: 'ADD_API_KEY'; key: ApiKey }
+  | { type: 'REVOKE_API_KEY'; id: string }
+  | { type: 'UPSERT_WEBHOOK_ENDPOINT'; endpoint: WebhookEndpoint }
+  | { type: 'ADD_WEBHOOK_DELIVERY'; delivery: WebhookDelivery }
+  | { type: 'ADD_API_LOG'; log: ApiRequestLog }
+  | { type: 'ADD_TEAM_MEMBER'; member: TeamMember }
+  | { type: 'UPDATE_TEAM_MEMBER'; id: string; patch: Partial<TeamMember> }
+  | { type: 'REMOVE_TEAM_MEMBER'; id: string }
+  | { type: 'ADD_REPORT'; report: Report }
+  | { type: 'UPDATE_REPORT'; id: string; patch: Partial<Report> }
+  | { type: 'UPSERT_SCHEDULE'; schedule: ReportSchedule }
+  | { type: 'REMOVE_SCHEDULE'; id: string }
+  | { type: 'ADD_SAVED_VIEW'; view: SavedView }
+  | { type: 'REMOVE_SAVED_VIEW'; id: string }
+  | { type: 'SET_NOTIFICATION_PREFS'; prefs: NotificationPreference[] }
+  | { type: 'ADD_AUDIT'; entry: AuditEntry }
+  | { type: 'ADJUST_BALANCE'; currency: Balance['currency']; delta: Partial<Balance> };
+
+// ─── Reducer ─────────────────────────────────────────────────────────────────
 function reducer(state: AppState, action: Action): AppState {
   switch (action.type) {
-    case 'SET_MERCHANT': {
-      const seed = generateSeedData(action.payload.id);
+    case 'BOOTSTRAP': {
+      const seed = generateSeed();
       return {
-        ...initialState,
-        merchant: action.payload,
-        customers: seed.customers,
-        transactions: seed.transactions,
-        beneficiaries: seed.beneficiaries,
-        bulkJobs: seed.bulkJobs,
-        teamMembers: seed.teamMembers,
-        auditLogs: seed.auditLogs,
-        reports: seed.reports,
-        webhookDeliveries: seed.webhookDeliveries,
-        wallets: seed.wallets,
-        kytResults: seed.kytResults,
-        travelRuleData: seed.travelRuleData,
-        notificationPrefs: DEFAULT_NOTIFICATION_PREFS,
-        integrationStatuses: DEFAULT_INTEGRATION_STATUSES,
-        isAuthenticated: true,
+        ...EMPTY,
+        ...seed,
+        organisation: { ...seed.organisation, ...action.organisation },
+        authenticated: true,
+        hydrated: true,
+        environment: 'sandbox',
+        currentRole: 'admin',
+        currentUserEmail: 'anuj@pi42.com',
+        timezoneMode: 'local',
+        revealedSenders: [],
       };
     }
-    case 'UPDATE_MERCHANT':
-      return { ...state, merchant: state.merchant ? { ...state.merchant, ...action.payload } : null };
-    case 'ADD_CUSTOMER':
-      return { ...state, customers: [...state.customers, action.payload] };
-    case 'UPDATE_CUSTOMER':
-      return { ...state, customers: state.customers.map(c => c.id === action.payload.id ? action.payload : c) };
-    case 'ADD_TRANSACTION':
-      return { ...state, transactions: [action.payload, ...state.transactions] };
-    case 'UPDATE_TRANSACTION':
-      return { ...state, transactions: state.transactions.map(t => t.id === action.payload.id ? { ...t, ...action.payload } : t) };
-    case 'UPDATE_POOL_BALANCE':
-      return { ...state, merchant: state.merchant ? { ...state.merchant, poolBalance: action.payload } : null };
+
+    case 'LOAD':
+      return { ...EMPTY, ...action.state, hydrated: true };
+
+    case 'HYDRATED':
+      return { ...state, hydrated: true };
+
+    case 'SIGN_OUT':
+      return { ...EMPTY, hydrated: true };
+
+    case 'SET_ENVIRONMENT':
+      return { ...state, environment: action.environment };
+
+    case 'SET_ROLE':
+      return { ...state, currentRole: action.role };
+
+    case 'SET_TIMEZONE':
+      return { ...state, timezoneMode: action.mode };
+
+    case 'REVEAL_SENDER':
+      return state.revealedSenders.includes(action.senderId)
+        ? state
+        : { ...state, revealedSenders: [...state.revealedSenders, action.senderId] };
+
+    case 'UPDATE_ORG':
+      return {
+        ...state,
+        organisation: state.organisation ? { ...state.organisation, ...action.patch } : null,
+      };
+
+    case 'ADD_PAYOUT':
+      return { ...state, payouts: [action.payout, ...state.payouts] };
+
+    case 'UPDATE_PAYOUT':
+      return {
+        ...state,
+        payouts: state.payouts.map((p) => (p.id === action.id ? { ...p, ...action.patch } : p)),
+      };
+
+    case 'ADVANCE_PAYOUT': {
+      const at = new Date().toISOString();
+      return {
+        ...state,
+        payouts: state.payouts.map((p) => {
+          if (p.id !== action.id) return p;
+          return {
+            ...p,
+            status: action.status,
+            updatedAt: at,
+            ...(action.utr ? { utr: action.utr } : {}),
+            ...(action.inboundRef ? { inboundRef: action.inboundRef } : {}),
+            timeline: [
+              ...p.timeline,
+              {
+                id: `tl_${action.status}_${Date.now()}`,
+                status: action.status,
+                at,
+                actor: 'system' as const,
+                note: action.note,
+                externalRef: action.externalRef,
+                externalRefLabel: action.externalRefLabel,
+              },
+            ],
+          };
+        }),
+      };
+    }
+
+    case 'ADD_SENDER':
+      return { ...state, senders: [action.sender, ...state.senders] };
+
+    case 'UPDATE_SENDER':
+      return {
+        ...state,
+        senders: state.senders.map((s) => (s.id === action.id ? { ...s, ...action.patch } : s)),
+      };
+
     case 'ADD_BENEFICIARY':
-      return { ...state, beneficiaries: [...state.beneficiaries, action.payload] };
-    case 'UPDATE_BENEFICIARY':
-      return { ...state, beneficiaries: state.beneficiaries.map(b => b.id === action.payload.id ? action.payload : b) };
-    case 'REMOVE_BENEFICIARY':
-      return { ...state, beneficiaries: state.beneficiaries.filter(b => b.id !== action.payload) };
-    case 'ADD_BULK_JOB':
-      return { ...state, bulkJobs: [action.payload, ...state.bulkJobs] };
-    case 'UPDATE_BULK_JOB':
-      return { ...state, bulkJobs: state.bulkJobs.map(j => j.id === action.payload.id ? action.payload : j) };
-    case 'ADD_TEAM_MEMBER':
-      return { ...state, teamMembers: [...state.teamMembers, action.payload] };
-    case 'UPDATE_TEAM_MEMBER':
-      return { ...state, teamMembers: state.teamMembers.map(m => m.id === action.payload.id ? action.payload : m) };
-    case 'REMOVE_TEAM_MEMBER':
-      return { ...state, teamMembers: state.teamMembers.filter(m => m.id !== action.payload) };
-    case 'ADD_AUDIT_LOG':
-      return { ...state, auditLogs: [action.payload, ...state.auditLogs] };
-    case 'ADD_POOL_TOPUP':
-      return { ...state, poolTopups: [action.payload, ...state.poolTopups] };
-    case 'UPDATE_POOL_TOPUP':
-      return { ...state, poolTopups: state.poolTopups.map(t => t.id === action.payload.id ? action.payload : t) };
-    case 'ADD_REPORT':
-      return { ...state, reports: [action.payload, ...state.reports] };
-    case 'UPDATE_REPORT':
-      return { ...state, reports: state.reports.map(r => r.id === action.payload.id ? action.payload : r) };
+      return { ...state, beneficiaries: [action.beneficiary, ...state.beneficiaries] };
+
+    case 'UPDATE_BENEFICIARY': {
+      return {
+        ...state,
+        beneficiaries: state.beneficiaries.map((b) => {
+          if (b.id !== action.id) return b;
+          // PRD §6.7 — record what changed, when and who changed it.
+          const tracked: (keyof Beneficiary)[] = ['name', 'accountNumber', 'ifsc', 'bankName'];
+          const changes = tracked
+            .filter((f) => action.patch[f] !== undefined && action.patch[f] !== b[f])
+            .map((f) => ({
+              id: `bch_${Date.now()}_${String(f)}`,
+              at: new Date().toISOString(),
+              by: action.changedBy ?? state.currentUserEmail,
+              field: String(f),
+              from: String(b[f] ?? ''),
+              to: String(action.patch[f] ?? ''),
+            }));
+          return {
+            ...b,
+            ...action.patch,
+            changeHistory: [...changes, ...b.changeHistory],
+          };
+        }),
+      };
+    }
+
+    case 'SOFT_DELETE_BENEFICIARY':
+      // Never hard-deleted — referenced by historical payouts.
+      return {
+        ...state,
+        beneficiaries: state.beneficiaries.map((b) =>
+          b.id === action.id ? { ...b, deletedAt: new Date().toISOString() } : b,
+        ),
+      };
+
+    case 'ADD_BATCH':
+      return { ...state, batches: [action.batch, ...state.batches] };
+
+    case 'UPDATE_BATCH':
+      return {
+        ...state,
+        batches: state.batches.map((b) => (b.id === action.id ? { ...b, ...action.patch } : b)),
+      };
+
+    case 'RESOLVE_HIT':
+      return {
+        ...state,
+        screeningHits: state.screeningHits.map((h) =>
+          h.id === action.id
+            ? {
+                ...h,
+                status: action.status,
+                resolvedAt: new Date().toISOString(),
+                resolvedBy: action.by,
+                resolutionReason: action.reason,
+              }
+            : h,
+        ),
+      };
+
+    case 'RELEASE_HOLD': {
+      const hold = state.holds.find((h) => h.id === action.id);
+      return {
+        ...state,
+        holds: state.holds.map((h) =>
+          h.id === action.id
+            ? { ...h, releasedAt: new Date().toISOString(), releasedBy: action.by, releaseReason: action.reason }
+            : h,
+        ),
+        payouts: hold
+          ? state.payouts.map((p) =>
+              p.id === hold.payoutId
+                ? { ...p, status: 'processing' as PayoutStatus, holdIds: [], screeningStatus: 'cleared' }
+                : p,
+            )
+          : state.payouts,
+      };
+    }
+
+    case 'SUBMIT_DOCUMENT_REQUEST':
+      return {
+        ...state,
+        documentRequests: state.documentRequests.map((r) =>
+          r.id === action.id
+            ? { ...r, status: 'submitted', submittedAt: new Date().toISOString(), uploads: [...r.uploads, ...action.uploads] }
+            : r,
+        ),
+      };
+
+    case 'MATCH_RECON_ITEM':
+      return {
+        ...state,
+        reconItems: state.reconItems.map((i) =>
+          i.id === action.id
+            ? { ...i, status: 'manually_matched', matchedBy: action.by, matchedAt: new Date().toISOString() }
+            : i,
+        ),
+      };
+
+    case 'ADD_API_KEY':
+      return { ...state, apiKeys: [action.key, ...state.apiKeys] };
+
+    case 'REVOKE_API_KEY':
+      return {
+        ...state,
+        apiKeys: state.apiKeys.map((k) =>
+          k.id === action.id ? { ...k, revokedAt: new Date().toISOString() } : k,
+        ),
+      };
+
+    case 'UPSERT_WEBHOOK_ENDPOINT': {
+      const exists = state.webhookEndpoints.some((e) => e.id === action.endpoint.id);
+      return {
+        ...state,
+        webhookEndpoints: exists
+          ? state.webhookEndpoints.map((e) => (e.id === action.endpoint.id ? action.endpoint : e))
+          : [...state.webhookEndpoints, action.endpoint],
+      };
+    }
+
     case 'ADD_WEBHOOK_DELIVERY':
-      return { ...state, webhookDeliveries: [action.payload, ...state.webhookDeliveries].slice(0, 100) };
-    case 'ADD_WALLET':
-      return { ...state, wallets: [...state.wallets, action.payload] };
-    case 'UPDATE_WALLET':
-      return { ...state, wallets: state.wallets.map(w => w.id === action.payload.id ? action.payload : w) };
-    case 'SET_KYT_RESULT':
       return {
         ...state,
-        kytResults: [...state.kytResults.filter(k => k.transactionId !== action.payload.transactionId), action.payload],
-        transactions: state.transactions.map(t =>
-          t.id === action.payload.transactionId ? { ...t, kytResult: action.payload } : t
-        ),
+        webhookDeliveries: [action.delivery, ...state.webhookDeliveries].slice(0, 200),
       };
-    case 'SET_TRAVEL_RULE_DATA':
+
+    case 'ADD_API_LOG':
+      return { ...state, apiLogs: [action.log, ...state.apiLogs].slice(0, 200) };
+
+    case 'ADD_TEAM_MEMBER':
+      return { ...state, team: [...state.team, action.member] };
+
+    case 'UPDATE_TEAM_MEMBER':
       return {
         ...state,
-        travelRuleData: [...state.travelRuleData.filter(r => r.transactionId !== action.payload.transactionId), action.payload],
-        transactions: state.transactions.map(t =>
-          t.id === action.payload.transactionId ? { ...t, travelRuleData: action.payload } : t
-        ),
+        team: state.team.map((m) => (m.id === action.id ? { ...m, ...action.patch } : m)),
       };
-    case 'UPDATE_NOTIFICATION_PREFS':
-      return { ...state, notificationPrefs: action.payload };
-    case 'UPDATE_INTEGRATION_STATUS':
+
+    case 'REMOVE_TEAM_MEMBER':
+      return { ...state, team: state.team.filter((m) => m.id !== action.id) };
+
+    case 'ADD_REPORT':
+      return { ...state, reports: [action.report, ...state.reports] };
+
+    case 'UPDATE_REPORT':
       return {
         ...state,
-        integrationStatuses: state.integrationStatuses.map(s =>
-          s.provider === action.payload.provider ? action.payload : s
+        reports: state.reports.map((r) => (r.id === action.id ? { ...r, ...action.patch } : r)),
+      };
+
+    case 'UPSERT_SCHEDULE': {
+      const exists = state.schedules.some((s) => s.id === action.schedule.id);
+      return {
+        ...state,
+        schedules: exists
+          ? state.schedules.map((s) => (s.id === action.schedule.id ? action.schedule : s))
+          : [...state.schedules, action.schedule],
+      };
+    }
+
+    case 'REMOVE_SCHEDULE':
+      return { ...state, schedules: state.schedules.filter((s) => s.id !== action.id) };
+
+    case 'ADD_SAVED_VIEW':
+      return { ...state, savedViews: [...state.savedViews, action.view] };
+
+    case 'REMOVE_SAVED_VIEW':
+      return { ...state, savedViews: state.savedViews.filter((v) => v.id !== action.id) };
+
+    case 'SET_NOTIFICATION_PREFS':
+      return { ...state, notificationPrefs: action.prefs };
+
+    case 'ADD_AUDIT':
+      return { ...state, audit: [action.entry, ...state.audit] };
+
+    case 'ADJUST_BALANCE':
+      return {
+        ...state,
+        balances: state.balances.map((b) =>
+          b.currency === action.currency ? { ...b, ...action.delta } : b,
         ),
       };
-    case 'LOGOUT':
-      localStorage.removeItem('stablebridge_state');
-      return { ...initialState };
-    case 'LOAD_STATE':
-      return {
-        ...initialState,
-        ...action.payload,
-        notificationPrefs: action.payload.notificationPrefs?.length ? action.payload.notificationPrefs : DEFAULT_NOTIFICATION_PREFS,
-        integrationStatuses: action.payload.integrationStatuses?.length ? action.payload.integrationStatuses : DEFAULT_INTEGRATION_STATUSES,
-      };
+
     default:
       return state;
   }
 }
 
-// ─── Context ──────────────────────────────────────────────────────────────────
-interface AppContextType {
+// ─── Context ─────────────────────────────────────────────────────────────────
+interface AppContextValue {
   state: AppState;
   dispatch: React.Dispatch<Action>;
+  alerts: ConsoleAlert[];
+  /** Beneficiaries excluding soft-deleted, the default everywhere. */
+  activeBeneficiaries: Beneficiary[];
 }
 
-const AppContext = createContext<AppContextType | undefined>(undefined);
+const AppContext = createContext<AppContextValue | undefined>(undefined);
+
+const STORAGE_KEY = 'pi42_console_state';
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initialState);
+  const [state, dispatch] = useReducer(reducer, EMPTY);
 
+  // Restore once on mount.
   useEffect(() => {
-    if (state.isAuthenticated) {
-      localStorage.setItem('stablebridge_state', JSON.stringify(state));
+    const saved = localStorage.getItem(STORAGE_KEY);
+    if (!saved) {
+      dispatch({ type: 'HYDRATED' });
+      return;
     }
-  }, [state]);
-
-  useEffect(() => {
-    const saved = localStorage.getItem('stablebridge_state');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved) as AppState;
-        dispatch({ type: 'LOAD_STATE', payload: parsed });
-      } catch { /* ignore corrupt data */ }
+    try {
+      const parsed = JSON.parse(saved) as AppState;
+      if (parsed.authenticated && parsed.organisation) {
+        dispatch({ type: 'LOAD', state: parsed });
+      } else {
+        dispatch({ type: 'HYDRATED' });
+      }
+    } catch {
+      localStorage.removeItem(STORAGE_KEY);
+      dispatch({ type: 'HYDRATED' });
     }
   }, []);
 
-  return <AppContext.Provider value={{ state, dispatch }}>{children}</AppContext.Provider>;
+  useEffect(() => {
+    if (state.authenticated) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      } catch {
+        // Quota exceeded — the demo still works from memory.
+      }
+    } else {
+      localStorage.removeItem(STORAGE_KEY);
+    }
+  }, [state]);
+
+  const alerts = useMemo(
+    () =>
+      state.organisation
+        ? buildAlerts(
+            state.payouts,
+            state.screeningHits,
+            state.documentRequests,
+            state.balances,
+            state.organisation,
+          )
+        : [],
+    [state.payouts, state.screeningHits, state.documentRequests, state.balances, state.organisation],
+  );
+
+  const activeBeneficiaries = useMemo(
+    () => state.beneficiaries.filter((b) => !b.deletedAt),
+    [state.beneficiaries],
+  );
+
+  const value = useMemo(
+    () => ({ state, dispatch, alerts, activeBeneficiaries }),
+    [state, alerts, activeBeneficiaries],
+  );
+
+  return <AppContext.Provider value={value}>{children}</AppContext.Provider>;
 }
 
-export function useApp() {
+export function useApp(): AppContextValue {
   const ctx = useContext(AppContext);
   if (!ctx) throw new Error('useApp must be used within AppProvider');
   return ctx;
 }
 
-// ─── Transaction Simulator ────────────────────────────────────────────────────
-const PROGRESS_DELAYS: Partial<Record<TransactionStatus, number>> = {
-  CREATED: 800,
-  BALANCE_CHECK: 1200,
-  KYC_CHECK: 1000,
-  KYT_SCREENING: 2200,        // Chainalysis takes a moment
-  TRAVEL_RULE_CHECK: 1800,    // Notabene check
-  CONVERSION_PENDING: 2000,
-  PAYOUT_INITIATED: 1500,
-  PAYOUT_PROCESSING: 3000,
-};
-
-const NEXT_STATUS: Partial<Record<TransactionStatus, TransactionStatus>> = {
-  CREATED: 'BALANCE_CHECK',
-  BALANCE_CHECK: 'KYC_CHECK',
-  KYC_CHECK: 'KYT_SCREENING',
-  KYT_SCREENING: 'TRAVEL_RULE_CHECK',
-  TRAVEL_RULE_CHECK: 'CONVERSION_PENDING',
-  CONVERSION_PENDING: 'PAYOUT_INITIATED',
-  PAYOUT_INITIATED: 'PAYOUT_PROCESSING',
-  PAYOUT_PROCESSING: 'COMPLETED',
-};
-
-function generateKYTResult(txnId: string, amount: number): KYTResult {
-  const isLowRisk = amount < 2000;
+/** Convenience for writing an audit entry with the current actor and env. */
+export function auditEntry(
+  state: AppState,
+  action: string,
+  category: AuditEntry['category'],
+  entityType: string,
+  entityId: string,
+  description: string,
+  before?: AuditEntry['before'],
+  after?: AuditEntry['after'],
+): AuditEntry {
   return {
-    transactionId: txnId,
-    chainalysisId: `CHA-${Date.now()}`,
-    riskScore: isLowRisk ? Math.random() * 2 : Math.random() * 3 + 1,
-    riskLevel: isLowRisk ? 'low' : 'medium',
-    alerts: [],
-    screenedAt: new Date().toISOString(),
-    status: 'passed',
-    requiresReview: false,
+    id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    action,
+    category,
+    actor: state.currentUserEmail,
+    actorRole: state.currentRole,
+    entityType,
+    entityId,
+    description,
+    before,
+    after,
+    ipAddress: '103.21.45.67',
+    environment: state.environment,
+    at: new Date().toISOString(),
   };
-}
-
-function generateTravelRuleData(txnId: string, amountUSD: number, customerName: string, bankAccount: string): TravelRuleData {
-  const required = amountUSD >= 1000;
-  return {
-    transactionId: txnId,
-    notabeneId: `NTB-${Date.now()}`,
-    status: required ? 'compliant' : 'not_required',
-    threshold: 1000,
-    amountUSD,
-    required,
-    ivms101: required ? {
-      originatorName: 'StableBridge Platform',
-      originatorAccount: 'SB-POOL-001',
-      originatorAddress: 'Level 8, 1 Martin Place, Sydney NSW 2000',
-      originatorCountry: 'AU',
-      originatorDOB: '1990-01-01',
-      beneficiaryName: customerName,
-      beneficiaryAccount: bankAccount,
-      beneficiaryCountry: 'IN',
-    } : null,
-    sentAt: required ? new Date().toISOString() : undefined,
-    counterpartyVASP: required ? {
-      did: 'did:ethr:0x1234567890abcdef',
-      name: 'Reserve Bank of India VASP',
-      jurisdiction: 'IN',
-      leiCode: 'INR000RBICUSTODY',
-      website: 'https://rbi.org.in',
-    } : undefined,
-  };
-}
-
-export function createTransactionSimulator(
-  dispatch: React.Dispatch<Action>,
-  initialTxn: Transaction
-) {
-  const runStep = (current: Transaction) => {
-    const nextStatus = NEXT_STATUS[current.status];
-    if (!nextStatus) return;
-    const delay = PROGRESS_DELAYS[current.status] ?? 1000;
-
-    setTimeout(() => {
-      // Generate KYT result when entering KYT_SCREENING
-      if (nextStatus === 'KYT_SCREENING') {
-        const kytResult = generateKYTResult(current.id, current.cryptoAmount);
-        dispatch({ type: 'SET_KYT_RESULT', payload: kytResult });
-      }
-
-      // Generate Travel Rule data when entering TRAVEL_RULE_CHECK
-      if (nextStatus === 'TRAVEL_RULE_CHECK') {
-        const travelRule = generateTravelRuleData(
-          current.id,
-          current.cryptoAmount,
-          current.customerName,
-          current.bankAccountId
-        );
-        dispatch({ type: 'SET_TRAVEL_RULE_DATA', payload: travelRule });
-      }
-
-      const bankRef = nextStatus === 'COMPLETED' ? `IMPS${Date.now()}` : current.bankRef;
-      const fircNumber = nextStatus === 'COMPLETED' ? `FIRC${new Date().getFullYear()}${String(Date.now()).slice(-8)}` : undefined;
-
-      const updated: Transaction = {
-        ...current,
-        status: nextStatus,
-        updatedAt: new Date().toISOString(),
-        bankRef: bankRef ?? current.bankRef,
-        fircNumber: fircNumber ?? current.fircNumber,
-      };
-
-      dispatch({ type: 'UPDATE_TRANSACTION', payload: updated });
-
-      // Add audit log for key state transitions
-      if (nextStatus === 'COMPLETED' || nextStatus === 'KYT_BLOCKED' || nextStatus === 'TRAVEL_RULE_BLOCKED') {
-        dispatch({
-          type: 'ADD_AUDIT_LOG',
-          payload: {
-            id: `log_${Date.now()}`,
-            action: nextStatus === 'COMPLETED' ? 'transaction_completed' : nextStatus === 'KYT_BLOCKED' ? 'kyt_blocked' : 'travel_rule_sent',
-            actor: 'system',
-            entityType: 'transaction',
-            entityId: current.id,
-            description: `Transaction ${current.id} ${nextStatus.toLowerCase().replace('_', ' ')}`,
-            metadata: { transactionId: current.id, amount: current.cryptoAmount, token: current.cryptoToken },
-            ipAddress: '10.0.0.1',
-            timestamp: new Date().toISOString(),
-          },
-        });
-      }
-
-      if (!TERMINAL_STATES.includes(nextStatus)) {
-        runStep(updated);
-      }
-    }, delay);
-  };
-
-  runStep(initialTxn);
-}
-
-// ─── Bulk Job Simulator ───────────────────────────────────────────────────────
-export function createBulkJobSimulator(
-  dispatch: React.Dispatch<Action>,
-  job: BulkPaymentJob
-) {
-  let processed = 0;
-  const rows = [...job.rows];
-
-  const processNext = () => {
-    if (processed >= rows.length) {
-      const successRows = rows.filter(r => r.status === 'completed').length;
-      const failedRows = rows.filter(r => r.status === 'failed').length;
-      const finalJob: BulkPaymentJob = {
-        ...job,
-        rows,
-        status: failedRows === 0 ? 'completed' : successRows === 0 ? 'failed' : 'partial',
-        processedRows: rows.length,
-        successRows,
-        failedRows,
-        completedAt: new Date().toISOString(),
-      };
-      dispatch({ type: 'UPDATE_BULK_JOB', payload: finalJob });
-      return;
-    }
-
-    rows[processed] = { ...rows[processed], status: 'processing' };
-    dispatch({ type: 'UPDATE_BULK_JOB', payload: { ...job, rows: [...rows], processedRows: processed, status: 'processing' } });
-
-    setTimeout(() => {
-      const success = Math.random() > 0.08;
-      rows[processed] = {
-        ...rows[processed],
-        status: success ? 'completed' : 'failed',
-        transactionId: success ? `txn_bulk_${Date.now()}_${processed}` : undefined,
-        error: success ? undefined : 'Bank account validation failed',
-      };
-      processed++;
-      dispatch({ type: 'UPDATE_BULK_JOB', payload: { ...job, rows: [...rows], processedRows: processed, status: 'processing' } });
-      setTimeout(processNext, 400 + Math.random() * 600);
-    }, 800 + Math.random() * 1200);
-  };
-
-  processNext();
-}
-
-// ─── Pool Top-up Simulator ────────────────────────────────────────────────────
-export function createTopupSimulator(
-  dispatch: React.Dispatch<Action>,
-  topup: PoolTopup,
-  merchantCurrentBalance: number
-) {
-  // Simulate deposit detection after 5–8 seconds
-  setTimeout(() => {
-    dispatch({ type: 'UPDATE_POOL_TOPUP', payload: { ...topup, status: 'detected', confirmations: 0 } });
-
-    setTimeout(() => {
-      dispatch({ type: 'UPDATE_POOL_TOPUP', payload: { ...topup, status: 'confirming', confirmations: 3, txHash: `0x${Math.random().toString(16).substring(2, 66)}` } });
-
-      setTimeout(() => {
-        dispatch({ type: 'UPDATE_POOL_TOPUP', payload: { ...topup, status: 'credited', confirmations: 6, confirmedAt: new Date().toISOString() } });
-        dispatch({ type: 'UPDATE_POOL_BALANCE', payload: merchantCurrentBalance + topup.amount });
-        dispatch({
-          type: 'ADD_AUDIT_LOG',
-          payload: {
-            id: `log_${Date.now()}`,
-            action: 'pool_topup_completed',
-            actor: 'system',
-            entityType: 'wallet',
-            entityId: topup.id,
-            description: `Pool top-up of ${topup.amount} ${topup.token} credited`,
-            metadata: { amount: topup.amount, token: topup.token },
-            ipAddress: '10.0.0.1',
-            timestamp: new Date().toISOString(),
-          },
-        });
-      }, 4000);
-    }, 3000);
-  }, 5000 + Math.random() * 3000);
 }
