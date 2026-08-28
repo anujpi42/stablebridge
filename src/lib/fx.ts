@@ -56,56 +56,60 @@ function cutOffIso(corridor: Corridor, isoDate: string): string {
 }
 
 /**
+ * The published row for one corridor on one calendar day.
+ *
+ * Non-business days are emitted explicitly, carrying the rate that applied —
+ * PRD §6.10: "shown explicitly with the rate that applied, rather than omitted."
+ */
+function makeRateRow(corridor: Corridor, d: Date): FxRate {
+  const originCountry = CORRIDORS[corridor].originCountry as 'US' | 'AE';
+  const iso = toIsoDate(d);
+  const businessDay = isBusinessDay(d, originCountry) && isBusinessDay(d, 'IN');
+
+  if (businessDay) {
+    const { rate, mid } = rateFor(corridor, iso);
+    return {
+      id: `fx_${corridor}_${iso}`,
+      corridor,
+      businessDate: iso,
+      rate,
+      midMarketRate: mid,
+      publishedAt: publishedIso(corridor, iso),
+      cutOffAt: cutOffIso(corridor, iso),
+      isBusinessDay: true,
+      publishedBy: 'treasury@pi42.com',
+    };
+  }
+
+  const prevIso = toIsoDate(previousBusinessDay(d, 'IN'));
+  const { rate, mid } = rateFor(corridor, prevIso);
+  return {
+    id: `fx_${corridor}_${iso}`,
+    corridor,
+    businessDate: iso,
+    rate,
+    midMarketRate: mid,
+    publishedAt: publishedIso(corridor, prevIso),
+    cutOffAt: cutOffIso(corridor, iso),
+    isBusinessDay: false,
+    carriedFrom: prevIso,
+    publishedBy: 'treasury@pi42.com',
+  };
+}
+
+/**
  * Builds the rate archive backwards from `today`, one row per corridor per
- * calendar day. Non-business days are present explicitly, carrying the rate
- * that applied — PRD §6.10: "shown explicitly with the rate that applied,
- * rather than omitted."
+ * calendar day.
  */
 export function buildRateArchive(days: number, today = new Date()): FxRate[] {
   const out: FxRate[] = [];
 
   (Object.keys(CORRIDORS) as Corridor[]).forEach((corridor) => {
-    const originCountry = CORRIDORS[corridor].originCountry as 'US' | 'AE';
-
     for (let i = 0; i < days; i++) {
       const d = new Date(today);
       d.setUTCDate(d.getUTCDate() - i);
       d.setUTCHours(0, 0, 0, 0);
-      const iso = toIsoDate(d);
-
-      const businessDay = isBusinessDay(d, originCountry) && isBusinessDay(d, 'IN');
-
-      if (businessDay) {
-        const { rate, mid } = rateFor(corridor, iso);
-        out.push({
-          id: `fx_${corridor}_${iso}`,
-          corridor,
-          businessDate: iso,
-          rate,
-          midMarketRate: mid,
-          publishedAt: publishedIso(corridor, iso),
-          cutOffAt: cutOffIso(corridor, iso),
-          isBusinessDay: true,
-          publishedBy: 'treasury@pi42.com',
-        });
-      } else {
-        // Carry the previous business day's rate, and say so.
-        const prev = previousBusinessDay(d, 'IN');
-        const prevIso = toIsoDate(prev);
-        const { rate, mid } = rateFor(corridor, prevIso);
-        out.push({
-          id: `fx_${corridor}_${iso}`,
-          corridor,
-          businessDate: iso,
-          rate,
-          midMarketRate: mid,
-          publishedAt: publishedIso(corridor, prevIso),
-          cutOffAt: cutOffIso(corridor, iso),
-          isBusinessDay: false,
-          carriedFrom: prevIso,
-          publishedBy: 'treasury@pi42.com',
-        });
-      }
+      out.push(makeRateRow(corridor, d));
     }
   });
 
@@ -128,6 +132,49 @@ export function buildRateArchive(days: number, today = new Date()): FxRate[] {
   }
 
   return out.sort((a, b) => b.businessDate.localeCompare(a.businessDate));
+}
+
+/**
+ * Brings a restored archive up to the current date.
+ *
+ * The archive is seeded once at signup and then persisted. Without this, the
+ * first midnight (UTC) after a session is created leaves the newest row on
+ * yesterday, `todaysRate` returns undefined, and payout creation dies with
+ * "No rate published for this corridor today" — the whole money-movement flow,
+ * gone, for every returning user.
+ *
+ * Append-only by construction: rows that already exist are never rewritten, so
+ * published rates stay immutable and any supersession notes survive intact.
+ * Rates are seeded by date, so a day added later gets the same value it would
+ * have had if it had been generated up front.
+ */
+export function topUpArchive(archive: FxRate[], today = new Date()): FxRate[] {
+  if (!archive.length) return buildRateArchive(400, today);
+
+  const todayIso = toIsoDate(today);
+  const appended: FxRate[] = [];
+
+  (Object.keys(CORRIDORS) as Corridor[]).forEach((corridor) => {
+    const existing = new Set(
+      archive.filter((r) => r.corridor === corridor).map((r) => r.businessDate),
+    );
+    if (!existing.size) return;
+
+    const newest = [...existing].sort().pop()!;
+    if (newest >= todayIso) return;
+
+    const cursor = new Date(`${newest}T00:00:00Z`);
+    // Bounded so a corrupt or far-past `newest` cannot spin forever.
+    for (let guard = 0; guard < 400; guard++) {
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+      const iso = toIsoDate(cursor);
+      if (iso > todayIso) break;
+      if (!existing.has(iso)) appended.push(makeRateRow(corridor, new Date(cursor)));
+    }
+  });
+
+  if (!appended.length) return archive;
+  return [...archive, ...appended].sort((a, b) => b.businessDate.localeCompare(a.businessDate));
 }
 
 /** The rate in force for a corridor on a given date, honouring supersession. */

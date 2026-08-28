@@ -8,6 +8,7 @@ import type {
 } from '../types';
 import type { ChainLeg, CustodyWallet, OtcFill } from '../types/internal';
 import { generateSeed, buildAlerts } from '../lib/seed';
+import { topUpArchive } from '../lib/fx';
 import type { TimeZoneMode } from '../lib/time';
 
 // ─── State ───────────────────────────────────────────────────────────────────
@@ -152,7 +153,15 @@ function reducer(state: AppState, action: Action): AppState {
     }
 
     case 'LOAD':
-      return { ...EMPTY, ...action.state, hydrated: true };
+      return {
+        ...EMPTY,
+        ...action.state,
+        // A persisted archive stops at the day it was seeded. Without topping
+        // it up, the first midnight after signup leaves `todaysRate` undefined
+        // and payout creation dies for every returning user.
+        fxArchive: topUpArchive(action.state.fxArchive ?? []),
+        hydrated: true,
+      };
 
     case 'HYDRATED':
       return { ...state, hydrated: true };
